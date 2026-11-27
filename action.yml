@@ -1,0 +1,176 @@
+name: 'LebitSH Build and Push Docker Image'
+description: 'Drop-in replacement for docker/build-push-action and useblacksmith/build-push-action backed by LebitSH NVMe CoW BuildKit Sticky Disks'
+inputs:
+  context:
+    description: 'Build context path'
+    required: false
+    default: '.'
+  file:
+    description: 'Path to Dockerfile'
+    required: false
+    default: ''
+  tags:
+    description: 'Newline or comma-separated image tags'
+    required: false
+    default: ''
+  push:
+    description: 'Push built image directly from builder to registry'
+    required: false
+    default: 'false'
+  load:
+    description: 'Load built image into local Docker daemon'
+    required: false
+    default: 'false'
+  platforms:
+    description: 'Target platforms (e.g. linux/amd64)'
+    required: false
+    default: ''
+  build-args:
+    description: 'Newline-separated build args'
+    required: false
+    default: ''
+  secrets:
+    description: 'Newline-separated secrets'
+    required: false
+    default: ''
+  ssh:
+    description: 'Newline-separated SSH agent sockets or keys'
+    required: false
+    default: ''
+  target:
+    description: 'Target build stage to build'
+    required: false
+    default: ''
+  labels:
+    description: 'List of metadata for an image'
+    required: false
+    default: ''
+  annotations:
+    description: 'List of annotations for an image'
+    required: false
+    default: ''
+  provenance:
+    description: 'Generate provenance attestation'
+    required: false
+    default: ''
+  sbom:
+    description: 'Generate SBOM attestation'
+    required: false
+    default: ''
+  outputs:
+    description: 'List of output destinations'
+    required: false
+    default: ''
+  no-cache:
+    description: 'Do not use cache when building the image'
+    required: false
+    default: 'false'
+  pull:
+    description: 'Always attempt to pull all referenced images'
+    required: false
+    default: 'false'
+  network:
+    description: 'Networking mode for RUN instructions during build'
+    required: false
+    default: ''
+  builder:
+    description: 'Builder instance'
+    required: false
+    default: ''
+  cache-from:
+    description: 'Optional external cache sources (auto-wired to LebitSH NVMe Sticky Disk when omitted)'
+    required: false
+    default: ''
+  cache-to:
+    description: 'Optional cache export destinations (auto-wired to LebitSH NVMe Sticky Disk when omitted)'
+    required: false
+    default: ''
+outputs:
+  imageid:
+    description: 'Image ID'
+    value: ${{ steps.build.outputs.imageid }}
+  digest:
+    description: 'Image digest'
+    value: ${{ steps.build.outputs.digest }}
+  metadata:
+    description: 'Build result metadata'
+    value: ${{ steps.build.outputs.metadata }}
+runs:
+  using: 'composite'
+  steps:
+    - id: resolve-cache
+      name: Resolve LebitSH BuildKit Sticky Disk Cache
+      shell: bash
+      env:
+        USER_CACHE_FROM: ${{ inputs.cache-from }}
+        USER_CACHE_TO: ${{ inputs.cache-to }}
+      run: |
+        set -euo pipefail
+        CACHE_FROM="${USER_CACHE_FROM}"
+        CACHE_TO="${USER_CACHE_TO}"
+        CACHE_DIR="${LEBIT_DOCKER_CACHE_DIR:-}"
+        if [[ -z "${CACHE_FROM}" && -z "${CACHE_TO}" && -n "${CACHE_DIR}" ]]; then
+          mkdir -p "${CACHE_DIR}" "${CACHE_DIR}.next"
+          if [[ -f "${CACHE_DIR}/index.json" ]]; then
+            CACHE_FROM="type=local,src=${CACHE_DIR}"
+          fi
+          CACHE_TO="type=local,dest=${CACHE_DIR}.next,mode=max"
+        fi
+        {
+          echo "cache_from<<EOF"
+          echo "${CACHE_FROM}"
+          echo "EOF"
+          echo "cache_to<<EOF"
+          echo "${CACHE_TO}"
+          echo "EOF"
+        } >> "${GITHUB_OUTPUT}"
+    - id: build
+      name: Build and push via LebitSH BuildKit
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.file }}
+        tags: ${{ inputs.tags }}
+        push: ${{ inputs.push }}
+        load: ${{ inputs.load }}
+        platforms: ${{ inputs.platforms }}
+        build-args: ${{ inputs.build-args }}
+        secrets: ${{ inputs.secrets }}
+        ssh: ${{ inputs.ssh }}
+        target: ${{ inputs.target }}
+        labels: ${{ inputs.labels }}
+        annotations: ${{ inputs.annotations }}
+        provenance: ${{ inputs.provenance }}
+        sbom: ${{ inputs.sbom }}
+        outputs: ${{ inputs.outputs }}
+        no-cache: ${{ inputs.no-cache }}
+        pull: ${{ inputs.pull }}
+        network: ${{ inputs.network }}
+        builder: ${{ inputs.builder }}
+        cache-from: ${{ steps.resolve-cache.outputs.cache_from }}
+        cache-to: ${{ steps.resolve-cache.outputs.cache_to }}
+    - name: Commit Docker Layer Cache Sticky Disk
+      if: success() && env.LEBIT_DOCKER_LEASE_ID != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        CACHE_DIR="${LEBIT_DOCKER_CACHE_DIR:-}"
+        if [[ -n "${CACHE_DIR}" && -f "${CACHE_DIR}.next/index.json" ]]; then
+          rm -rf "${CACHE_DIR}.prev"
+          [[ -d "${CACHE_DIR}" ]] && mv "${CACHE_DIR}" "${CACHE_DIR}.prev"
+          mv "${CACHE_DIR}.next" "${CACHE_DIR}"
+          rm -rf "${CACHE_DIR}.prev"
+        fi
+        STORAGE_URL="${LEBIT_STORAGE_URL:-http://172.28.0.1:8082}"
+        JOB_TOKEN="${LEBIT_JOB_TOKEN:-${LEBIT_STICKYDISK_TOKEN:-}}"
+        if [[ -z "${JOB_TOKEN}" ]]; then
+          exit 0
+        fi
+        PAYLOAD=$(jq -nc \
+          --arg lease_id "${LEBIT_DOCKER_LEASE_ID}" \
+          --arg default_branch "${GITHUB_BASE_REF:-main}" \
+          '{lease_id:$lease_id,default_branch:$default_branch}')
+        curl -fsS --max-time 15 -X POST "${STORAGE_URL%/}/v1/stickydisk/commit" \
+          -H "Authorization: Bearer ${JOB_TOKEN}" \
+          -H "Content-Type: application/json" \
+          -d "${PAYLOAD}" || true
