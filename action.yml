@@ -155,22 +155,50 @@ runs:
       run: |
         set -euo pipefail
         CACHE_DIR="${LEBIT_DOCKER_CACHE_DIR:-}"
+        MOUNT_ROOT="${LEBIT_DOCKER_MOUNT_PATH:-}"
+        BACKUP_DIR=""
+
         if [[ -n "${CACHE_DIR}" && -f "${CACHE_DIR}.next/index.json" ]]; then
-          rm -rf "${CACHE_DIR}.prev"
-          [[ -d "${CACHE_DIR}" ]] && mv "${CACHE_DIR}" "${CACHE_DIR}.prev"
+          # Stage previous cache outside the sticky disk clone dir (same filesystem for O(1) rename)
+          # so it is not double-counted in the commit size, yet can be restored if commit fails.
+          if [[ -n "${MOUNT_ROOT}" && -w "$(dirname "${MOUNT_ROOT}")" ]]; then
+            BACKUP_DIR="$(dirname "${MOUNT_ROOT}")/.cache-prev-${LEBIT_DOCKER_LEASE_ID}"
+          else
+            BACKUP_DIR="${CACHE_DIR}.prev"
+          fi
+          rm -rf "${BACKUP_DIR}"
+          if [[ -d "${CACHE_DIR}" ]]; then
+            mv "${CACHE_DIR}" "${BACKUP_DIR}"
+          fi
           mv "${CACHE_DIR}.next" "${CACHE_DIR}"
-          rm -rf "${CACHE_DIR}.prev"
+        elif [[ -n "${CACHE_DIR}" && -d "${CACHE_DIR}.next" ]]; then
+          rm -rf "${CACHE_DIR}.next"
         fi
+
         STORAGE_URL="${LEBIT_STORAGE_URL:-http://172.28.0.1:8082}"
         JOB_TOKEN="${LEBIT_JOB_TOKEN:-${LEBIT_STICKYDISK_TOKEN:-}}"
         if [[ -z "${JOB_TOKEN}" ]]; then
+          [[ -n "${BACKUP_DIR}" ]] && rm -rf "${BACKUP_DIR}"
           exit 0
         fi
         PAYLOAD=$(jq -nc \
           --arg lease_id "${LEBIT_DOCKER_LEASE_ID}" \
           --arg default_branch "${GITHUB_BASE_REF:-main}" \
           '{lease_id:$lease_id,default_branch:$default_branch}')
-        curl -fsS --max-time 15 -X POST "${STORAGE_URL%/}/v1/stickydisk/commit" \
+
+        COMMIT_OUT=""
+        if COMMIT_OUT=$(curl -fsS --max-time 60 -X POST "${STORAGE_URL%/}/v1/stickydisk/commit" \
           -H "Authorization: Bearer ${JOB_TOKEN}" \
           -H "Content-Type: application/json" \
-          -d "${PAYLOAD}" || true
+          -d "${PAYLOAD}" 2>&1); then
+          [[ -n "${BACKUP_DIR}" ]] && rm -rf "${BACKUP_DIR}"
+          echo "Committed LebitSH Docker cache sticky disk (lease=${LEBIT_DOCKER_LEASE_ID}): ${COMMIT_OUT}"
+        else
+          echo "::warning::Failed to commit LebitSH Docker cache sticky disk (lease=${LEBIT_DOCKER_LEASE_ID}, storage=${STORAGE_URL}): ${COMMIT_OUT}"
+          if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" && -n "${CACHE_DIR}" ]]; then
+            mkdir -p "$(dirname "${CACHE_DIR}")"
+            rm -rf "${CACHE_DIR}"
+            mv "${BACKUP_DIR}" "${CACHE_DIR}"
+            echo "::notice::Preserved previous Docker BuildKit cache directory at ${CACHE_DIR} after commit failure."
+          fi
+        fi
